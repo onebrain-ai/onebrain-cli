@@ -138,7 +138,7 @@ pub fn run_vault_sync(vault_root: &Path, opts: VaultSyncOptions) -> VaultSyncRes
             progress.stop("harness merge failed");
             eprintln!(
                 "✗ vault-sync: harness merge failed: {e}\n\
-                 💡 check that CLAUDE.md / GEMINI.md / AGENTS.md at the vault root are readable UTF-8 text and writable, then \
+                 💡 check that CLAUDE.md / GEMINI.md / AGENTS.md at the vault root are writable, then \
                  retry `onebrain vault sync`"
             );
             result.error = Some(e.to_string());

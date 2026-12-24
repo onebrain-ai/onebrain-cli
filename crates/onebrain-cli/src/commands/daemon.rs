@@ -2212,18 +2212,21 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
-    /// The built `onebrain` binary, next to or above this test executable.
+    /// A built binary, from the profile folder this test runs in.
     /// `assert_cmd`'s lookup fails in unit tests from Rust 1.100 on: cargo sets
     /// `CARGO_BIN_EXE_*` for integration tests only and moved the test
-    /// executables to `target/<profile>/build/<crate>/<hash>/out`.
-    fn onebrain_bin() -> std::path::PathBuf {
-        let name = format!("onebrain{}", std::env::consts::EXE_SUFFIX);
+    /// executables from `<profile>/deps` to `<profile>/build/<crate>/<hash>/out`.
+    #[cfg(unix)]
+    fn cargo_bin(name: &str) -> PathBuf {
         let exe = std::env::current_exe().unwrap();
-        exe.ancestors()
-            .skip(1)
-            .map(|dir| dir.join(&name))
-            .find(|bin| bin.is_file())
-            .expect("onebrain binary not built")
+        let bin = exe
+            .ancestors()
+            .find(|dir| dir.ends_with("deps") || dir.ends_with("build"))
+            .and_then(Path::parent)
+            .expect("test executable outside a cargo profile folder")
+            .join(name);
+        assert!(bin.is_file(), "not built: {}", bin.display());
+        bin
     }
 
     fn pid_file(dir: &Path) -> PathBuf {
@@ -3240,7 +3243,7 @@ mod tests {
         /// the fixed default port. Extra env goes on via [`Self::with_env`].
         fn new(home: &Path, cache: &Path) -> Self {
             Self {
-                bin: onebrain_bin(),
+                bin: cargo_bin("onebrain"),
                 envs: vec![
                     ("HOME".into(), home.display().to_string()),
                     ("ONEBRAIN_CACHE_DIR".into(), cache.display().to_string()),
@@ -3324,7 +3327,7 @@ mod tests {
         // test on the same machine. (We exercise PID-file lifecycle here, not
         // HTTP — the curl-the-port smoke test is the manual verify step.)
         let run = |verb: &str| -> String {
-            let out = Command::new(onebrain_bin())
+            let out = Command::new(cargo_bin("onebrain"))
                 .env("HOME", home.path())
                 .isolate_cache_root(cache.path())
                 .env("ONEBRAIN_DAEMON_PORT", "0")
@@ -3410,7 +3413,7 @@ mod tests {
         let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = occupied.local_addr().unwrap().port();
 
-        let out = Command::new(onebrain_bin())
+        let out = Command::new(cargo_bin("onebrain"))
             .env("HOME", home.path())
             .isolate_cache_root(cache.path())
             .env("ONEBRAIN_DAEMON_PORT", port.to_string())
@@ -3503,7 +3506,7 @@ mod tests {
             ("ONEBRAIN_DAEMON_IDLE_SECS", "0".to_string()),
         ];
         let run = |verb: &str| -> std::process::Output {
-            let mut cmd = Command::new(onebrain_bin());
+            let mut cmd = Command::new(cargo_bin("onebrain"));
             for (k, v) in &envs {
                 cmd.env(k, v);
             }
@@ -3629,7 +3632,7 @@ mod tests {
         let cache = tempdir().unwrap();
         let home_path = home.path().to_path_buf();
         let cache_path = cache.path().to_path_buf();
-        let bin = onebrain_bin();
+        let bin = cargo_bin("onebrain");
         let _teardown = StopDaemonOnDrop::new(home.path(), cache.path());
 
         // Spawn N threads that each run `onebrain daemon start` as close to
@@ -3786,7 +3789,7 @@ mod tests {
 
         let home = tempdir().unwrap();
         let cache = tempdir().unwrap();
-        let bin = onebrain_bin();
+        let bin = cargo_bin("onebrain");
         let _teardown = StopDaemonOnDrop::new(home.path(), cache.path());
         let run_dir = home.path().join(".onebrain").join("run");
         std::fs::create_dir_all(&run_dir).unwrap();
@@ -3865,7 +3868,7 @@ mod tests {
         )
         .unwrap();
         let cache = tempdir().unwrap();
-        let bin = onebrain_bin();
+        let bin = cargo_bin("onebrain");
         let _teardown = StopDaemonOnDrop::new(home.path(), cache.path());
 
         // Start WITH --vault and WITHOUT $ONEBRAIN_VAULT (env_remove makes the
@@ -3936,7 +3939,7 @@ mod tests {
         std::fs::create_dir_all(&subdir).unwrap();
 
         let cache = tempdir().unwrap();
-        let bin = onebrain_bin();
+        let bin = cargo_bin("onebrain");
         let _teardown = StopDaemonOnDrop::new(home.path(), cache.path());
 
         // Start with NO --vault and NO $ONEBRAIN_VAULT, from a SUBDIRECTORY
@@ -4013,7 +4016,7 @@ mod tests {
         )
         .unwrap();
 
-        let bin = onebrain_bin();
+        let bin = cargo_bin("onebrain");
         let _teardown = StopDaemonOnDrop::new(home.path(), cache.path());
 
         // Start a daemon for A and for B CONCURRENTLY (two threads racing), each
@@ -4168,7 +4171,7 @@ mod tests {
         )
         .unwrap();
         let cache = tempdir().unwrap();
-        let bin = onebrain_bin();
+        let bin = cargo_bin("onebrain");
         let _teardown = StopDaemonOnDrop::new(home.path(), cache.path());
 
         // Start a daemon bound to X.

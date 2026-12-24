@@ -8,11 +8,12 @@
 //!      c. Collect `@`-lines from source not already present in vault.
 //!      d. If none — return 0.
 //!      e. Insert them before the LAST `@`-line in vault. If vault has no `@`-line, append `["", ...newImports]` to the end.
-//!   2. `AGENTS.md` only, before (c): bring the OneBrain startup block up to date.
+//!   2. `AGENTS.md` only, after that: bring the OneBrain startup block up to date.
 //!      The text between the two markers belongs to OneBrain; it is replaced, or
 //!      added at the top when the vault has none. Codex does not expand `@`-lines,
 //!      so without this block it never loads the vault's instructions or memory.
-//!      Damaged markers or a symlinked file are left alone, with a warning.
+//!      Damaged markers, a symlink or a failed write leave the file as it was,
+//!      with a warning; they never fail the update.
 //!      The release's block must not hold lines that start with `@`: step (e)
 //!      would treat them as the vault's own imports.
 //!   3. Return total imports added across all three files.
@@ -22,7 +23,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::Path;
 
@@ -38,8 +39,7 @@ const BLOCK_UPDATED: &str =
 /// The three harness files vault-sync merges.
 pub const HARNESS_FILES: [&str; 3] = ["CLAUDE.md", "GEMINI.md", "AGENTS.md"];
 
-/// Merge a single harness file. Returns count of new `@`-import lines added;
-/// a startup-block change is not counted.
+/// Merge a single harness file. Returns count of new `@`-import lines added.
 pub fn merge_harness_file(
     extracted_dir: &Path,
     vault_root: &Path,
@@ -53,49 +53,22 @@ pub fn merge_harness_file(
         Err(_) => return Ok(0), // Source not in tarball — nothing to do
     };
 
-    // A linked AGENTS.md may be shared with other folders: never write to it.
-    if filename == "AGENTS.md" && dest_path.is_symlink() {
-        let current = fs::read_to_string(&dest_path).unwrap_or_default();
-        if sync_startup_block(&repo_text, &current) != Ok(None) {
-            eprintln!(
-                "⚠ vault-sync: AGENTS.md is a symlink, so its startup block was not updated; \
-                 Codex may start without this vault's memory\n\
-                 💡 replace the link with a regular file, then run `onebrain plugin update` again"
-            );
-        }
-        return Ok(0);
-    }
-
-    let mut vault_text = match fs::read_to_string(&dest_path) {
+    let vault_text = match fs::read_to_string(&dest_path) {
         Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => {
+        // Not UTF-8 text: skip it, so the user's file is not overwritten.
+        Err(e) if e.kind() == ErrorKind::InvalidData => {
+            eprintln!(
+                "⚠ vault-sync: {filename} was not updated: it is not UTF-8 text\n\
+                 💡 save it as UTF-8, then run `onebrain plugin update` again"
+            );
+            return Ok(0);
+        }
+        Err(_) => {
             // Vault copy doesn't exist — write repo version verbatim.
             fs::write(&dest_path, &repo_text)?;
             return Ok(count_at_lines(&repo_text));
         }
-        // Unreadable (permissions, not UTF-8): never overwrite the user's file.
-        Err(e) => return Err(e),
     };
-
-    let mut block_changed = false;
-    if filename == "AGENTS.md" {
-        match sync_startup_block(&repo_text, &vault_text) {
-            Ok(None) => {}
-            Ok(Some(updated)) => {
-                vault_text = updated;
-                block_changed = true;
-            }
-            Err(DamagedMarkers) => {
-                eprintln!(
-                    "⚠ vault-sync: AGENTS.md startup block not updated: its markers are \
-                 damaged, repeated or around other text\n\
-                 💡 remove every `{STARTUP_BEGIN}` and `{STARTUP_END}` line and the OneBrain text \
-                 between them, then run `onebrain plugin update` again"
-                );
-                return Ok(0);
-            }
-        }
-    }
 
     // Build set of trimmed @-lines already in vault.
     let vault_at_set: HashSet<&str> = vault_text
@@ -112,10 +85,6 @@ pub fn merge_harness_file(
         .collect();
 
     if new_imports.is_empty() {
-        if block_changed {
-            replace_file(&dest_path, &vault_text)?;
-            eprintln!("{BLOCK_UPDATED}");
-        }
         return Ok(0);
     }
 
@@ -145,11 +114,44 @@ pub fn merge_harness_file(
     }
 
     let merged = vault_lines.join("\n");
-    replace_file(&dest_path, &merged)?;
-    if block_changed {
-        eprintln!("{BLOCK_UPDATED}");
-    }
+    fs::write(&dest_path, merged)?;
     Ok(new_imports.len() as u64)
+}
+
+/// Bring the startup block in the vault's `AGENTS.md` up to date. The block is an
+/// extra: whatever stops it is a warning, never a failed update.
+fn refresh_startup_block(extracted_dir: &Path, vault_root: &Path) {
+    let path = vault_root.join("AGENTS.md");
+    let Ok(repo) = fs::read_to_string(extracted_dir.join("AGENTS.md")) else {
+        return;
+    };
+    // `merge_harness_file` has already reported a file that cannot be read.
+    let Ok(vault) = fs::read_to_string(&path) else {
+        return;
+    };
+    let problem = match sync_startup_block(&repo, &vault) {
+        Ok(None) => return,
+        // A linked file may be shared with other folders.
+        Ok(Some(_)) if path.is_symlink() => {
+            "the file is a symlink\n💡 replace the link with a regular file".to_string()
+        }
+        Ok(Some(updated)) => match fs::write(&path, updated) {
+            Ok(()) => {
+                eprintln!("{BLOCK_UPDATED}");
+                return;
+            }
+            Err(e) => format!("{e}\n💡 make the file writable"),
+        },
+        Err(DamagedMarkers) => format!(
+            "its markers are damaged, repeated or around other text\n\
+             💡 remove every `{STARTUP_BEGIN}` and `{STARTUP_END}` line and the OneBrain text \
+             between them"
+        ),
+    };
+    eprintln!(
+        "⚠ vault-sync: AGENTS.md startup block not updated, so Codex may start without this \
+         vault's memory: {problem}, then run `onebrain plugin update` again"
+    );
 }
 
 /// Merge all three harness files. Returns total imports added.
@@ -158,6 +160,7 @@ pub fn merge_harness_files(extracted_dir: &Path, vault_root: &Path) -> std::io::
     for filename in HARNESS_FILES {
         total += merge_harness_file(extracted_dir, vault_root, filename)?;
     }
+    refresh_startup_block(extracted_dir, vault_root);
     Ok(total)
 }
 
@@ -211,8 +214,8 @@ fn frontmatter_end(text: &str) -> usize {
 ///
 /// The range is replaced, so it must be ours beyond doubt: one marker of each
 /// kind, alone on its line without indentation, with OneBrain's own heading as
-/// the first line inside, and no other marker or code fence. Anything else is `DamagedMarkers`. This does not parse
-/// Markdown: whatever surrounds the block, only OneBrain's text is replaced.
+/// the first line inside, no other marker or code fence inside, and not wrapped in
+/// a code fence. Anything else is `DamagedMarkers`.
 fn startup_block_range(text: &str) -> Result<Option<Range<usize>>, DamagedMarkers> {
     let (mut begins, mut ends) = (Vec::new(), Vec::new());
     let mut offset = 0;
@@ -238,24 +241,15 @@ fn startup_block_range(text: &str) -> Result<Option<Range<usize>>, DamagedMarker
     let inside = text[begin + STARTUP_BEGIN.len()..end - STARTUP_END.len()].trim_start();
     let ours = inside.lines().next().map(str::trim_end) == Some(STARTUP_HEADING)
         // Signs that the two markers do not belong together.
-        && !["onebrain:startup:", "```", "~~~"].iter().any(|s| inside.contains(s));
+        && !["onebrain:startup:", "```", "~~~"].iter().any(|s| inside.contains(s))
+        // An example in someone's own notes.
+        && !(is_fence(text[..begin].trim_end().lines().next_back())
+            && is_fence(text[end..].trim_start().lines().next()));
     ours.then_some(Some(begin..end)).ok_or(DamagedMarkers)
 }
 
-/// Replace a user's file so that a failed write cannot truncate it. A symlink is
-/// written through, as before.
-fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
-    if path.is_symlink() {
-        return fs::write(path, text);
-    }
-    // A rename would succeed on a read-only file; keep refusing it.
-    fs::OpenOptions::new().write(true).open(path)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
-    tmp.write_all(text.as_bytes())?;
-    tmp.as_file().sync_all()?;
-    fs::set_permissions(tmp.path(), fs::metadata(path)?.permissions())?;
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(())
+fn is_fence(line: Option<&str>) -> bool {
+    line.is_some_and(|l| l.trim_start().starts_with("```") || l.trim_start().starts_with("~~~"))
 }
 
 fn count_at_lines(text: &str) -> u64 {
@@ -266,6 +260,7 @@ fn count_at_lines(text: &str) -> u64 {
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::PathBuf;
     use tempfile::tempdir;
 
     fn write(p: &Path, s: &str) {
@@ -367,7 +362,7 @@ mod tests {
         let (ext, vault) = (dir.path().join("ext"), dir.path().join("vault"));
         write(&ext.join("AGENTS.md"), source);
         write(&vault.join("AGENTS.md"), before);
-        let added = merge_harness_file(&ext, &vault, "AGENTS.md").unwrap();
+        let added = merge_harness_files(&ext, &vault).unwrap();
         (added, fs::read_to_string(vault.join("AGENTS.md")).unwrap())
     }
 
@@ -417,11 +412,15 @@ mod tests {
             format!("\u{feff}{STARTUP_BEGIN}\r\n{STARTUP_HEADING}\r\nnew\r\n{STARTUP_END}\r\n\r\n# Mine\r\n@a.md\r\n")
         );
         assert_eq!(merge_agents(&source, &after), (0, after.clone()));
+        // An outdated block in such a file is replaced too.
+        let old = after.replace("\r\nnew\r\n", "\r\nold\r\n");
+        assert_ne!(old, after);
+        assert_eq!(merge_agents(&source, &old), (0, after));
     }
 
     #[test]
     fn agents_with_damaged_markers_is_left_alone() {
-        let source = agents("new", "@a.md\n@b.md\n");
+        let source = agents("new", "@a.md\n");
         for before in [
             format!("{STARTUP_BEGIN}\nno end\n@a.md\n"),
             format!("{STARTUP_END}\nno begin\n@a.md\n"),
@@ -479,6 +478,8 @@ mod tests {
             format!("- ```sh\n  x\n  ```\n\n```\n{example}```\n@a.md\n"),
             format!("{example}\n{}", agents("old", "@a.md\n")),
             format!("{STARTUP_BEGIN}\n{STARTUP_HEADING}.sh\nmine\n{STARTUP_END}\n@a.md\n"),
+            // OneBrain's heading with the user's own text, as an example.
+            format!("```md\n\n{}\n```\n@a.md\n", agents("Read our checklist first.", "")),
             // Each marker in its own code fence.
             format!("```\n{STARTUP_BEGIN}\n{STARTUP_HEADING}\n```\nnotes\n```\n{STARTUP_END}\n```\n@a.md\n"),
             // A first end marker with text after it.
@@ -490,95 +491,116 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn agents_symlink_target_is_never_written() {
-        let dir = tempdir().unwrap();
-        let (ext, vault) = (dir.path().join("ext"), dir.path().join("vault"));
-        let shared = dir.path().join("shared.md");
-        write(&ext.join("AGENTS.md"), &agents("new", "@a.md\n@b.md\n"));
-        write(&shared, "# Shared\n@a.md\n");
-        fs::create_dir_all(&vault).unwrap();
-        std::os::unix::fs::symlink(&shared, vault.join("AGENTS.md")).unwrap();
-        assert_eq!(merge_harness_file(&ext, &vault, "AGENTS.md").unwrap(), 0);
-        assert_eq!(fs::read_to_string(&shared).unwrap(), "# Shared\n@a.md\n");
-        assert!(vault.join("AGENTS.md").is_symlink());
-        // A dangling link must not create its target.
-        fs::remove_file(&shared).unwrap();
-        assert_eq!(merge_harness_file(&ext, &vault, "AGENTS.md").unwrap(), 0);
-        assert!(!shared.exists());
+    /// A release and a vault that both have `name`; returns (ext, vault, file).
+    fn pair(dir: &Path, name: &str, source: &str, before: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let (ext, vault) = (dir.join("ext"), dir.join("vault"));
+        write(&ext.join(name), source);
+        write(&vault.join(name), before);
+        let file = vault.join(name);
+        (ext, vault, file)
     }
 
     #[cfg(unix)]
     #[test]
-    fn read_only_vault_file_is_still_refused() {
-        use std::os::unix::fs::PermissionsExt;
+    fn symlinked_files_still_get_imports_but_not_the_block() {
+        for name in HARNESS_FILES {
+            let dir = tempdir().unwrap();
+            let source = agents("new", "@a.md\n@b.md\n");
+            let (ext, vault, file) = pair(dir.path(), name, &source, "# Shared\n@a.md\n");
+            let shared = dir.path().join("shared.md");
+            fs::rename(&file, &shared).unwrap();
+            std::os::unix::fs::symlink(&shared, &file).unwrap();
+            assert_eq!(merge_harness_files(&ext, &vault).unwrap(), 1);
+            assert!(file.is_symlink());
+            assert_eq!(
+                fs::read_to_string(&shared).unwrap(),
+                "# Shared\n@b.md\n@a.md\n"
+            );
+        }
+    }
+
+    #[test]
+    fn a_block_that_cannot_be_written_does_not_fail_the_update() {
         let dir = tempdir().unwrap();
-        let (ext, vault) = (dir.path().join("ext"), dir.path().join("vault"));
-        let file = vault.join("AGENTS.md");
-        write(&ext.join("AGENTS.md"), &agents("new", "@a.md\n"));
-        write(&file, "# Mine\n@a.md\n");
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        let before = "# Mine\n@a.md\n";
+        let (ext, vault, file) = pair(dir.path(), "AGENTS.md", &agents("new", "@a.md\n"), before);
+        let writable = fs::metadata(&file).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&file, read_only).unwrap();
         if fs::OpenOptions::new().write(true).open(&file).is_ok() {
             return; // root ignores the mode
         }
-        assert!(merge_harness_file(&ext, &vault, "AGENTS.md").is_err());
-        assert_eq!(fs::read_to_string(&file).unwrap(), "# Mine\n@a.md\n");
+        assert_eq!(merge_harness_files(&ext, &vault).unwrap(), 0);
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        fs::set_permissions(&file, writable).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
-    fn agents_write_replaces_the_file_whole_and_keeps_its_mode() {
+    fn files_are_updated_in_place_even_in_a_read_only_folder() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let dir = tempdir().unwrap();
-        let (ext, vault) = (dir.path().join("ext"), dir.path().join("vault"));
-        let file = vault.join("AGENTS.md");
-        write(&ext.join("AGENTS.md"), &agents("new", "@a.md\n"));
-        write(&file, "# Mine\n@a.md\n");
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
-        let inode = fs::metadata(&file).unwrap().ino();
-        merge_harness_file(&ext, &vault, "AGENTS.md").unwrap();
-        let after = fs::metadata(&file).unwrap();
-        // A new inode: the old file was never truncated in place.
-        assert_ne!(after.ino(), inode);
-        assert_eq!(after.mode() & 0o777, 0o640);
-        assert_eq!(
-            fs::read_dir(&vault).unwrap().count(),
-            1,
-            "no temp file left"
-        );
-    }
-
-    #[test]
-    fn agents_source_without_a_block_changes_nothing() {
-        let before = agents("mine", "@a.md\n");
-        assert_eq!(merge_agents("@a.md\n", &before), (0, before.clone()));
-    }
-
-    #[test]
-    fn unreadable_vault_file_is_not_overwritten() {
-        let dir = tempdir().unwrap();
-        let (ext, vault) = (dir.path().join("ext"), dir.path().join("vault"));
-        write(&ext.join("AGENTS.md"), &agents("new", "@a.md\n"));
-        fs::create_dir_all(&vault).unwrap();
-        fs::write(vault.join("AGENTS.md"), [0xff, 0xfe, b'\n']).unwrap();
-        assert!(merge_harness_file(&ext, &vault, "AGENTS.md").is_err());
-        assert_eq!(
-            fs::read(vault.join("AGENTS.md")).unwrap(),
-            [0xff, 0xfe, b'\n']
-        );
-    }
-
-    #[test]
-    fn claude_and_gemini_text_between_markers_is_not_touched() {
-        for name in ["CLAUDE.md", "GEMINI.md"] {
+        for name in HARNESS_FILES {
             let dir = tempdir().unwrap();
-            let (ext, vault) = (dir.path().join("ext"), dir.path().join("vault"));
-            let before = agents("mine", "@a.md\n");
-            write(&ext.join(name), &agents("new", "@a.md\n"));
-            write(&vault.join(name), &before);
-            assert_eq!(merge_harness_file(&ext, &vault, name).unwrap(), 0);
-            assert_eq!(fs::read_to_string(vault.join(name)).unwrap(), before);
+            let source = agents("new", "@a.md\n@b.md\n");
+            let (ext, vault, file) = pair(dir.path(), name, &source, "# Mine\n@a.md\n");
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+            fs::set_permissions(&vault, fs::Permissions::from_mode(0o555)).unwrap();
+            let before = fs::metadata(&file).unwrap();
+            assert_eq!(merge_harness_files(&ext, &vault).unwrap(), 1);
+            let after = fs::metadata(&file).unwrap();
+            fs::set_permissions(&vault, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!((after.ino(), after.mode()), (before.ino(), before.mode()));
+            let text = fs::read_to_string(&file).unwrap();
+            assert!(text.ends_with("# Mine\n@b.md\n@a.md\n"), "{text}");
+            assert_eq!(text.starts_with(STARTUP_BEGIN), name == "AGENTS.md");
+        }
+    }
+
+    #[test]
+    fn a_current_file_is_not_written_again() {
+        let dir = tempdir().unwrap();
+        let source = agents("new", "@a.md\n");
+        let (ext, vault, file) = pair(dir.path(), "AGENTS.md", &source, &source);
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let handle = fs::OpenOptions::new().write(true).open(&file).unwrap();
+        handle.set_modified(old).unwrap();
+        drop(handle);
+        assert_eq!(merge_harness_files(&ext, &vault).unwrap(), 0);
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), old);
+    }
+
+    #[test]
+    fn agents_source_without_a_block_only_adds_imports() {
+        let before = agents("mine", "@a.md\n");
+        let after = agents("mine", "@b.md\n@a.md\n");
+        assert_eq!(merge_agents("@a.md\n@b.md\n", &before), (1, after));
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_is_skipped_and_kept() {
+        for name in HARNESS_FILES {
+            let dir = tempdir().unwrap();
+            let (ext, vault, file) = pair(dir.path(), name, &agents("new", "@a.md\n"), "");
+            fs::write(&file, [0xff, 0xfe, b'\n']).unwrap();
+            assert_eq!(merge_harness_files(&ext, &vault).unwrap(), 0);
+            assert_eq!(fs::read(&file).unwrap(), [0xff, 0xfe, b'\n']);
+        }
+    }
+
+    #[test]
+    fn claude_and_gemini_only_get_imports() {
+        for name in ["CLAUDE.md", "GEMINI.md"] {
+            for (before, after) in [
+                (agents("mine", "@a.md\n"), agents("mine", "@b.md\n@a.md\n")),
+                ("# Mine\n@a.md\n".into(), "# Mine\n@b.md\n@a.md\n".into()),
+            ] {
+                let dir = tempdir().unwrap();
+                let source = agents("new", "@a.md\n@b.md\n");
+                let (ext, vault, file) = pair(dir.path(), name, &source, &before);
+                assert_eq!(merge_harness_files(&ext, &vault).unwrap(), 1);
+                assert_eq!(fs::read_to_string(&file).unwrap(), after);
+            }
         }
     }
 }
