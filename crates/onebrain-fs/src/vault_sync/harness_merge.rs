@@ -180,7 +180,8 @@ fn sync_startup_block(repo: &str, vault: &str) -> Result<Option<String>, Damaged
             // A byte-order mark and YAML frontmatter only count at the very top.
             let at = frontmatter_end(vault);
             let (top, body) = vault.split_at(at);
-            format!("{top}{block}{eol}{eol}{body}")
+            let gap = if top.ends_with("---") { eol } else { "" };
+            format!("{top}{gap}{block}{eol}{eol}{body}")
         }
     };
     Ok((updated != vault).then_some(updated))
@@ -195,8 +196,7 @@ fn frontmatter_end(text: &str) -> usize {
         match (i, line.trim_end()) {
             (0, "---") => {}
             (0, _) => return bom,
-            // A last line without a newline leaves no room for the block below it.
-            (_, "---") if line.ends_with('\n') => return offset,
+            (_, "---") => return offset,
             _ => {}
         }
     }
@@ -207,7 +207,7 @@ fn frontmatter_end(text: &str) -> usize {
 ///
 /// The range is replaced, so it must be ours beyond doubt: one marker of each
 /// kind, alone on its line without indentation, with OneBrain's own heading as
-/// the first line inside. Anything else is `DamagedMarkers`. This does not parse
+/// the first line inside, and no other marker or code fence. Anything else is `DamagedMarkers`. This does not parse
 /// Markdown: whatever surrounds the block, only OneBrain's text is replaced.
 fn startup_block_range(text: &str) -> Result<Option<Range<usize>>, DamagedMarkers> {
     let (mut begins, mut ends) = (Vec::new(), Vec::new());
@@ -226,20 +226,16 @@ fn startup_block_range(text: &str) -> Result<Option<Range<usize>>, DamagedMarker
             _ => {}
         }
     }
-    match (begins.as_slice(), ends.as_slice()) {
-        ([], []) => Ok(None),
-        ([begin], [end])
-            if begin < end
-                && text[begin + STARTUP_BEGIN.len()..*end]
-                    .trim_start()
-                    .lines()
-                    .next()
-                    .is_some_and(|line| line.trim_end() == STARTUP_HEADING) =>
-        {
-            Ok(Some(*begin..*end))
-        }
-        _ => Err(DamagedMarkers),
-    }
+    let (begin, end) = match (begins.as_slice(), ends.as_slice()) {
+        ([], []) => return Ok(None),
+        ([begin], [end]) if begin < end => (*begin, *end),
+        _ => return Err(DamagedMarkers),
+    };
+    let inside = text[begin + STARTUP_BEGIN.len()..end - STARTUP_END.len()].trim_start();
+    let ours = inside.lines().next().map(str::trim_end) == Some(STARTUP_HEADING)
+        // Signs that the two markers do not belong together.
+        && !["onebrain:startup:", "```", "~~~"].iter().any(|s| inside.contains(s));
+    ours.then_some(Some(begin..end)).ok_or(DamagedMarkers)
 }
 
 /// Replace a user's file so that a failed write cannot truncate it. A symlink is
@@ -460,6 +456,15 @@ mod tests {
     }
 
     #[test]
+    fn agents_frontmatter_at_the_end_of_the_file_stays_first() {
+        let (_, after) = merge_agents(&agents("new", ""), "---\ntags: [ops]\n---");
+        assert_eq!(
+            after,
+            format!("---\ntags: [ops]\n---\n{}", agents("new", "\n"))
+        );
+    }
+
+    #[test]
     fn agents_markers_around_user_text_are_left_alone() {
         let example = format!("{STARTUP_BEGIN}\nKeep this example.\n{STARTUP_END}\n");
         let source = agents("new", "@a.md\n");
@@ -469,6 +474,10 @@ mod tests {
             format!("- ```sh\n  x\n  ```\n\n```\n{example}```\n@a.md\n"),
             format!("{example}\n{}", agents("old", "@a.md\n")),
             format!("{STARTUP_BEGIN}\n{STARTUP_HEADING}.sh\nmine\n{STARTUP_END}\n@a.md\n"),
+            // Each marker in its own code fence.
+            format!("```\n{STARTUP_BEGIN}\n{STARTUP_HEADING}\n```\nnotes\n```\n{STARTUP_END}\n```\n@a.md\n"),
+            // A first end marker with text after it.
+            format!("{STARTUP_BEGIN}\n{STARTUP_HEADING}\n{STARTUP_END} x\nnotes\n{STARTUP_END}\n@a.md\n"),
             // Lone carriage returns end a line too.
             format!("{STARTUP_BEGIN}\n{STARTUP_HEADING}\n{STARTUP_END}\rnotes\r{STARTUP_BEGIN}\n{STARTUP_HEADING}\n{STARTUP_END}\n@a.md\n"),
         ] {
