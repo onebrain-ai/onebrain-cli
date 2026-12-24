@@ -186,7 +186,8 @@ fn sync_startup_block(repo: &str, vault: &str) -> Result<Option<String>, Damaged
 /// examples are ignored. An indented marker is ambiguous, so it counts as damage.
 fn startup_block_range(text: &str) -> Result<Option<Range<usize>>, DamagedMarkers> {
     let (mut begins, mut ends) = (Vec::new(), Vec::new());
-    let mut fence: Option<&str> = None;
+    // The open fence, and whether it sits in a list item or quote.
+    let mut fence: Option<(&str, bool)> = None;
     let mut offset = 0;
     for raw in text.split_inclusive('\n') {
         let line = raw.trim_start_matches('\u{feff}');
@@ -197,16 +198,21 @@ fn startup_block_range(text: &str) -> Result<Option<Range<usize>>, DamagedMarker
         // Four spaces or a tab make a line plain code: it cannot open or close a fence.
         let indent = &line[..line.len() - body.len()];
         let can_fence = indent.len() <= 3 && !indent.contains('\t');
-        if let Some(open) = fence {
+        let inner = strip_containers(body);
+        if let Some((open, nested)) = fence {
             // Closed by at least as many of the same character, and nothing else.
-            if can_fence && body.starts_with(open) && body.trim_start_matches(&open[..1]).is_empty()
+            let close = if nested { inner } else { body };
+            if (can_fence || nested)
+                && close.starts_with(open)
+                && close.trim_start_matches(&open[..1]).is_empty()
             {
                 fence = None;
             }
             continue;
         }
-        if can_fence {
-            fence = opening_fence(body);
+        let nested = inner.len() != body.len();
+        if can_fence || nested {
+            fence = opening_fence(inner).map(|run| (run, nested));
         }
         match body {
             STARTUP_BEGIN | STARTUP_END if body.len() != line.len() => return Err(DamagedMarkers),
@@ -219,6 +225,27 @@ fn startup_block_range(text: &str) -> Result<Option<Range<usize>>, DamagedMarker
         ([], []) => Ok(None),
         ([begin], [end]) if begin < end => Ok(Some(*begin..*end)),
         _ => Err(DamagedMarkers),
+    }
+}
+
+/// A line without its leading list markers and quote signs (`- `, `1. `, `> `).
+fn strip_containers(mut line: &str) -> &str {
+    loop {
+        let digits = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        let rest = if let Some(rest) = line.strip_prefix('>') {
+            rest
+        } else {
+            let marker = if digits.len() == line.len() {
+                line.strip_prefix(['-', '*', '+'])
+            } else {
+                digits.strip_prefix(['.', ')'])
+            };
+            match marker {
+                Some(rest) if rest.starts_with([' ', '\t']) => rest,
+                _ => return line,
+            }
+        };
+        line = rest.trim_start();
     }
 }
 
@@ -435,6 +462,9 @@ mod tests {
             format!("```md\n{example}```\n@a.md\n"),
             format!("~~~~\n```\n~~~\n{example}~~~~\n@a.md\n"),
             format!("~~~\n    ~~~\n{example}~~~\n@a.md\n"),
+            format!("- ```sh\n  x\n  ```\n\n```\n{example}```\n@a.md\n"),
+            format!("- a\n  10. ```sh\n      x\n      ```\n\n```\n{example}```\n@a.md\n"),
+            format!("> ```sh\n> x\n> ```\n\n```\n{example}```\n@a.md\n"),
         ] {
             let source = agents("new", "@a.md\n");
             let (_, after) = merge_agents(&source, &before);
@@ -445,9 +475,15 @@ mod tests {
             assert_eq!(merge_agents(&source, &after), (0, after.clone()));
         }
         // Inline code that looks like a fence does not hide a real block.
-        let before = format!("```x```\n{}", agents("old", "@a.md\n"));
-        let (_, after) = merge_agents(&agents("new", "@a.md\n"), &before);
-        assert_eq!(after, before.replace("old", "new"));
+        for text in [
+            "```x```",
+            "- ```sh\n  x\n  ```",
+            "- item\n1. ข้อ\n> quote\n---\n2026",
+        ] {
+            let before = format!("{text}\n{}", agents("old", "@a.md\n"));
+            let (_, after) = merge_agents(&agents("new", "@a.md\n"), &before);
+            assert_eq!(after, before.replace("old", "new"));
+        }
     }
 
     #[cfg(unix)]
