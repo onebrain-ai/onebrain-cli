@@ -67,7 +67,7 @@ src/
     ├── walker.rs         list_files_recursive — best-effort recursive file listing
     ├── sync.rs           sync_plugin_files / sync_gemini_config (overlay + stale removal)
     ├── docs.rs           copy_root_docs — CONTRIBUTING/CHANGELOG/PLUGIN-CHANGELOG
-    ├── harness_merge.rs  merge_harness_files — merge @-import lines into CLAUDE/GEMINI/AGENTS.md
+    ├── harness_merge.rs  merge_harness_files — merge @-import lines into CLAUDE/GEMINI/AGENTS.md + sync the AGENTS.md startup block
     ├── vault_yml.rs      update_vault_yml — write update_channel back (atomic, backup-first)
     ├── pin.rs            pin_to_vault — refresh installed_plugins.json entries + normalize_path
     ├── cache_clean.rs    clean_plugin_cache — rm stale cache/*/onebrain/* version dirs
@@ -342,9 +342,9 @@ Steps 2–4 — overlay directories.
 **Connections** — called by: `orchestrate` (step 5).
 
 ### `src/vault_sync/harness_merge.rs`
-Step 6 — merge `@`-import lines into harness files.
+Step 6 — merge `@`-import lines into harness files, and keep the OneBrain startup block in `AGENTS.md` current (Codex does not expand `@`-lines, so it needs the block to load the vault).
 **Key types** — `HARNESS_FILES: [&str; 3]` (`CLAUDE.md`, `GEMINI.md`, `AGENTS.md`).
-**Key functions** — `merge_harness_files(extracted_dir, vault_root) -> io::Result<u64>` (sum); `merge_harness_file(.., filename)` — source-absent→0, vault-absent→write verbatim, else insert new `@`-lines before the last existing one (or append after a blank line); LF-only split (mirrors Bun, no CRLF normalize). Helper `count_at_lines`.
+**Key functions** — `merge_harness_files(extracted_dir, vault_root) -> io::Result<u64>` (sum); `merge_harness_file(.., filename)` — source-absent→0, vault-absent→write verbatim, else insert new `@`-lines before the last existing one (or append after a blank line); LF-only split (mirrors Bun, no CRLF normalize). `sync_startup_block(repo, vault)` — replaces the text between the `onebrain:startup` markers, or adds the block at the top; damaged markers print a warning and leave it alone. Helpers `startup_block_range`, `count_at_lines`.
 **Connections** — called by: `orchestrate`.
 
 ### `src/vault_sync/vault_yml.rs`

@@ -49,7 +49,9 @@ fn build_tarball(prefix: &str, version: &str, files: &[(&str, &str)]) -> Vec<u8>
             ),
         ];
         for (k, v) in files {
-            all.push((format!("{prefix}/{k}"), v.to_string()));
+            let path = format!("{prefix}/{k}");
+            all.retain(|(p, _)| *p != path);
+            all.push((path, v.to_string()));
         }
         for (path, content) in &all {
             let mut h = tar::Header::new_gnu();
@@ -364,6 +366,36 @@ fn harness_files_get_new_imports_injected() {
         .matches("@.claude/plugins/onebrain/INSTRUCTIONS.md")
         .count();
     assert_eq!(dup, 1);
+}
+
+#[test]
+fn old_agents_file_gets_the_startup_block_on_update() {
+    const BLOCK: &str =
+        "<!-- onebrain:startup:begin -->\nLoad the vault first.\n<!-- onebrain:startup:end -->\n";
+    const IMPORT: &str = "@.claude/plugins/onebrain/INSTRUCTIONS.md\n";
+    let dir = tempdir().unwrap();
+    let vault = make_vault(dir.path());
+    let before = format!("# My rules\n\nKeep this.  \n{IMPORT}");
+    fs::write(vault.join("AGENTS.md"), &before).unwrap();
+    let source = format!("{BLOCK}{IMPORT}");
+    let prefix = "onebrain-ai-onebrain-abc1234";
+    let tarball = build_tarball(prefix, "1.11.0", &[("AGENTS.md", &source)]);
+
+    let (status, _, stderr) = run_sync(&vault, &tarball, &[]);
+    assert!(status.success(), "stderr: {stderr}");
+    let after = fs::read_to_string(vault.join("AGENTS.md")).unwrap();
+    assert_eq!(after, format!("{BLOCK}\n{before}"));
+
+    // Damaged markers: the file stays, the update still succeeds and says why.
+    let damaged = after.replace("<!-- onebrain:startup:end -->\n", "");
+    fs::write(vault.join("AGENTS.md"), &damaged).unwrap();
+    let (status, _, stderr) = run_sync(&vault, &tarball, &[]);
+    assert!(status.success(), "stderr: {stderr}");
+    assert!(stderr.contains("startup block not updated"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(vault.join("AGENTS.md")).unwrap(),
+        damaged
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────
