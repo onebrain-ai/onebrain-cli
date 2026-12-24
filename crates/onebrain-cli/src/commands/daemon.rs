@@ -2212,6 +2212,20 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    /// The built `onebrain` binary, next to or above this test executable.
+    /// `assert_cmd`'s lookup fails in unit tests from Rust 1.100 on: cargo sets
+    /// `CARGO_BIN_EXE_*` for integration tests only and moved the test
+    /// executables to `target/<profile>/build/<crate>/<hash>/out`.
+    fn onebrain_bin() -> std::path::PathBuf {
+        let name = format!("onebrain{}", std::env::consts::EXE_SUFFIX);
+        let exe = std::env::current_exe().unwrap();
+        exe.ancestors()
+            .skip(1)
+            .map(|dir| dir.join(&name))
+            .find(|bin| bin.is_file())
+            .expect("onebrain binary not built")
+    }
+
     fn pid_file(dir: &Path) -> PathBuf {
         dir.join("daemon.pid")
     }
@@ -3226,7 +3240,7 @@ mod tests {
         /// the fixed default port. Extra env goes on via [`Self::with_env`].
         fn new(home: &Path, cache: &Path) -> Self {
             Self {
-                bin: assert_cmd::cargo::cargo_bin("onebrain"),
+                bin: onebrain_bin(),
                 envs: vec![
                     ("HOME".into(), home.display().to_string()),
                     ("ONEBRAIN_CACHE_DIR".into(), cache.display().to_string()),
@@ -3310,8 +3324,7 @@ mod tests {
         // test on the same machine. (We exercise PID-file lifecycle here, not
         // HTTP — the curl-the-port smoke test is the manual verify step.)
         let run = |verb: &str| -> String {
-            let out = Command::cargo_bin("onebrain")
-                .unwrap()
+            let out = Command::new(onebrain_bin())
                 .env("HOME", home.path())
                 .isolate_cache_root(cache.path())
                 .env("ONEBRAIN_DAEMON_PORT", "0")
@@ -3397,8 +3410,7 @@ mod tests {
         let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = occupied.local_addr().unwrap().port();
 
-        let out = Command::cargo_bin("onebrain")
-            .unwrap()
+        let out = Command::new(onebrain_bin())
             .env("HOME", home.path())
             .isolate_cache_root(cache.path())
             .env("ONEBRAIN_DAEMON_PORT", port.to_string())
@@ -3491,7 +3503,7 @@ mod tests {
             ("ONEBRAIN_DAEMON_IDLE_SECS", "0".to_string()),
         ];
         let run = |verb: &str| -> std::process::Output {
-            let mut cmd = Command::cargo_bin("onebrain").unwrap();
+            let mut cmd = Command::new(onebrain_bin());
             for (k, v) in &envs {
                 cmd.env(k, v);
             }
@@ -3610,7 +3622,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn concurrent_starts_yield_exactly_one_daemon() {
-        use assert_cmd::cargo::cargo_bin;
         use std::process::Command as StdCommand;
         use std::time::{Duration, Instant};
 
@@ -3618,7 +3629,7 @@ mod tests {
         let cache = tempdir().unwrap();
         let home_path = home.path().to_path_buf();
         let cache_path = cache.path().to_path_buf();
-        let bin = cargo_bin("onebrain");
+        let bin = onebrain_bin();
         let _teardown = StopDaemonOnDrop::new(home.path(), cache.path());
 
         // Spawn N threads that each run `onebrain daemon start` as close to
@@ -3770,13 +3781,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn daemon_stop_clears_a_wedged_lock() {
-        use assert_cmd::cargo::cargo_bin;
         use std::process::Command as StdCommand;
         use std::time::{Duration, Instant};
 
         let home = tempdir().unwrap();
         let cache = tempdir().unwrap();
-        let bin = cargo_bin("onebrain");
+        let bin = onebrain_bin();
         let _teardown = StopDaemonOnDrop::new(home.path(), cache.path());
         let run_dir = home.path().join(".onebrain").join("run");
         std::fs::create_dir_all(&run_dir).unwrap();
@@ -3844,7 +3854,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn daemon_start_vault_arg_binds_that_vault_without_env() {
-        use assert_cmd::cargo::cargo_bin;
         use std::process::Command as StdCommand;
         use std::time::{Duration, Instant};
 
@@ -3856,7 +3865,7 @@ mod tests {
         )
         .unwrap();
         let cache = tempdir().unwrap();
-        let bin = cargo_bin("onebrain");
+        let bin = onebrain_bin();
         let _teardown = StopDaemonOnDrop::new(home.path(), cache.path());
 
         // Start WITH --vault and WITHOUT $ONEBRAIN_VAULT (env_remove makes the
@@ -3913,7 +3922,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn daemon_start_bare_walks_up_cwd_vault() {
-        use assert_cmd::cargo::cargo_bin;
         use std::process::Command as StdCommand;
         use std::time::{Duration, Instant};
 
@@ -3928,7 +3936,7 @@ mod tests {
         std::fs::create_dir_all(&subdir).unwrap();
 
         let cache = tempdir().unwrap();
-        let bin = cargo_bin("onebrain");
+        let bin = onebrain_bin();
         let _teardown = StopDaemonOnDrop::new(home.path(), cache.path());
 
         // Start with NO --vault and NO $ONEBRAIN_VAULT, from a SUBDIRECTORY
@@ -3987,7 +3995,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn two_vault_daemons_coexist_status_lists_both_and_stop_all_retires() {
-        use assert_cmd::cargo::cargo_bin;
         use std::process::Command as StdCommand;
         use std::time::{Duration, Instant};
 
@@ -4006,7 +4013,7 @@ mod tests {
         )
         .unwrap();
 
-        let bin = cargo_bin("onebrain");
+        let bin = onebrain_bin();
         let _teardown = StopDaemonOnDrop::new(home.path(), cache.path());
 
         // Start a daemon for A and for B CONCURRENTLY (two threads racing), each
@@ -4150,7 +4157,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stop_vault_targets_slot_even_after_onebrain_yml_removed() {
-        use assert_cmd::cargo::cargo_bin;
         use std::process::Command as StdCommand;
         use std::time::{Duration, Instant};
 
@@ -4162,7 +4168,7 @@ mod tests {
         )
         .unwrap();
         let cache = tempdir().unwrap();
-        let bin = cargo_bin("onebrain");
+        let bin = onebrain_bin();
         let _teardown = StopDaemonOnDrop::new(home.path(), cache.path());
 
         // Start a daemon bound to X.

@@ -113,10 +113,7 @@ pub(crate) fn matches_spec(entry: &Value, spec: &HookSpec) -> bool {
     // Shell-form: "onebrain checkpoint stop --json" or the v3.0 form
     // "onebrain checkpoint stop". Both count as a match; the migration
     // pass in `apply_hooks` converts shell→exec AND ensures --json.
-    if args.is_none() && (cmd == spec.full_cmd() || matches_pre_json_full_cmd(cmd, spec)) {
-        return true;
-    }
-    false
+    args.is_none() && (cmd == spec.full_cmd() || matches_pre_json_full_cmd(cmd, spec))
 }
 
 /// Helper: `spec.args` minus the trailing `--json` flag, when present.
