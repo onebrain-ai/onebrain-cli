@@ -28,6 +28,9 @@ use std::path::Path;
 
 const STARTUP_BEGIN: &str = "<!-- onebrain:startup:begin -->";
 const STARTUP_END: &str = "<!-- onebrain:startup:end -->";
+/// First line of every block OneBrain ships. A release that changes it needs a
+/// CLI that knows both, or existing vaults keep their old block with a warning.
+const STARTUP_HEADING: &str = "## Required startup";
 
 const BLOCK_UPDATED: &str =
     "✓ vault-sync: updated the OneBrain startup block in AGENTS.md (your own text is unchanged)";
@@ -83,9 +86,10 @@ pub fn merge_harness_file(
                 block_changed = true;
             }
             Err(DamagedMarkers) => eprintln!(
-                "⚠ vault-sync: AGENTS.md startup block not updated: its markers are damaged\n\
-                 💡 keep one `{STARTUP_BEGIN}` line and one `{STARTUP_END}` line after it, both \
-                 without indentation, or delete them all, then run `onebrain plugin update` again"
+                "⚠ vault-sync: AGENTS.md startup block not updated: its markers are \
+                 damaged, repeated or around other text\n\
+                 💡 remove every `{STARTUP_BEGIN}` and `{STARTUP_END}` line and the OneBrain text \
+                 between them, then run `onebrain plugin update` again"
             ),
         }
     }
@@ -154,7 +158,7 @@ pub fn merge_harness_files(extracted_dir: &Path, vault_root: &Path) -> std::io::
     Ok(total)
 }
 
-/// The startup markers are unpaired, repeated or out of order.
+/// The markers are there, but not around exactly one block of OneBrain's.
 #[derive(Debug, PartialEq)]
 struct DamagedMarkers;
 
@@ -181,41 +185,24 @@ fn sync_startup_block(repo: &str, vault: &str) -> Result<Option<String>, Damaged
     Ok((updated != vault).then_some(updated))
 }
 
-/// Byte range from the begin marker through the end marker. A marker counts only
-/// when it is alone on its line and outside a fenced code block, so prose and
-/// examples are ignored. An indented marker is ambiguous, so it counts as damage.
+/// Byte range of the startup block, from the begin marker through the end marker.
+///
+/// The range is replaced, so it must be ours beyond doubt: one marker of each
+/// kind, alone on its line without indentation, with OneBrain's own heading as
+/// the first line inside. Anything else is `DamagedMarkers`. This does not parse
+/// Markdown: whatever surrounds the block, only OneBrain's text is replaced.
 fn startup_block_range(text: &str) -> Result<Option<Range<usize>>, DamagedMarkers> {
     let (mut begins, mut ends) = (Vec::new(), Vec::new());
-    // The open fence, and whether it sits in a list item or quote.
-    let mut fence: Option<(&str, bool)> = None;
     let mut offset = 0;
     for raw in text.split_inclusive('\n') {
         let line = raw.trim_start_matches('\u{feff}');
         let start = offset + (raw.len() - line.len());
         offset += raw.len();
         let line = line.trim_end();
-        let body = line.trim_start();
-        // Four spaces or a tab make a line plain code: it cannot open or close a fence.
-        let indent = &line[..line.len() - body.len()];
-        let can_fence = indent.len() <= 3 && !indent.contains('\t');
-        let inner = strip_containers(body);
-        if let Some((open, nested)) = fence {
-            // Closed by at least as many of the same character, and nothing else.
-            let close = if nested { inner } else { body };
-            if (can_fence || nested)
-                && close.starts_with(open)
-                && close.trim_start_matches(&open[..1]).is_empty()
-            {
-                fence = None;
+        match line.trim_start() {
+            STARTUP_BEGIN | STARTUP_END if line.starts_with(char::is_whitespace) => {
+                return Err(DamagedMarkers)
             }
-            continue;
-        }
-        let nested = inner.len() != body.len();
-        if can_fence || nested {
-            fence = opening_fence(inner).map(|run| (run, nested));
-        }
-        match body {
-            STARTUP_BEGIN | STARTUP_END if body.len() != line.len() => return Err(DamagedMarkers),
             STARTUP_BEGIN => begins.push(start),
             STARTUP_END => ends.push(start + STARTUP_END.len()),
             _ => {}
@@ -223,39 +210,16 @@ fn startup_block_range(text: &str) -> Result<Option<Range<usize>>, DamagedMarker
     }
     match (begins.as_slice(), ends.as_slice()) {
         ([], []) => Ok(None),
-        ([begin], [end]) if begin < end => Ok(Some(*begin..*end)),
+        ([begin], [end])
+            if begin < end
+                && text[begin + STARTUP_BEGIN.len()..*end]
+                    .trim_start()
+                    .starts_with(STARTUP_HEADING) =>
+        {
+            Ok(Some(*begin..*end))
+        }
         _ => Err(DamagedMarkers),
     }
-}
-
-/// A line without its leading list markers and quote signs (`- `, `1. `, `> `).
-fn strip_containers(mut line: &str) -> &str {
-    loop {
-        let digits = line.trim_start_matches(|c: char| c.is_ascii_digit());
-        let rest = if let Some(rest) = line.strip_prefix('>') {
-            rest
-        } else {
-            let marker = if digits.len() == line.len() {
-                line.strip_prefix(['-', '*', '+'])
-            } else {
-                digits.strip_prefix(['.', ')'])
-            };
-            match marker {
-                Some(rest) if rest.starts_with([' ', '\t']) => rest,
-                _ => return line,
-            }
-        };
-        line = rest.trim_start();
-    }
-}
-
-/// The run of backticks or tildes that opens a fenced code block, if any.
-fn opening_fence(line: &str) -> Option<&str> {
-    let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
-    let info = line.trim_start_matches(mark);
-    let run = &line[..line.len() - info.len()];
-    // "```x```" on one line is inline code, not a fence.
-    (run.len() >= 3 && !(mark == '`' && info.contains('`'))).then_some(run)
 }
 
 /// Replace a user's file so that a failed write cannot truncate it. A symlink is
@@ -374,7 +338,7 @@ mod tests {
     }
 
     fn agents(contract: &str, rest: &str) -> String {
-        format!("{STARTUP_BEGIN}\n{contract}\n{STARTUP_END}\n{rest}")
+        format!("{STARTUP_BEGIN}\n{STARTUP_HEADING}\n{contract}\n{STARTUP_END}\n{rest}")
     }
 
     /// Merge `source` into a vault holding `before`; return (added, file after).
@@ -395,7 +359,9 @@ mod tests {
         assert_eq!(added, 0);
         assert_eq!(
             after,
-            format!("{STARTUP_BEGIN}\nread memory first\n{STARTUP_END}\n\n{legacy}")
+            format!(
+                "{STARTUP_BEGIN}\n{STARTUP_HEADING}\nread memory first\n{STARTUP_END}\n\n{legacy}"
+            )
         );
         assert_eq!(merge_agents(&source, &after), (0, after.clone()));
     }
@@ -416,7 +382,9 @@ mod tests {
         assert_eq!(added, 1);
         assert_eq!(
             after,
-            format!("{STARTUP_BEGIN}\nnew\n{STARTUP_END}\n\n# Mine\n@b.md\n@a.md\n")
+            format!(
+                "{STARTUP_BEGIN}\n{STARTUP_HEADING}\nnew\n{STARTUP_END}\n\n# Mine\n@b.md\n@a.md\n"
+            )
         );
     }
 
@@ -426,7 +394,7 @@ mod tests {
         let (_, after) = merge_agents(&source, "\u{feff}# Mine\r\n@a.md\r\n");
         assert_eq!(
             after,
-            format!("\u{feff}{STARTUP_BEGIN}\r\nnew\r\n{STARTUP_END}\r\n\r\n# Mine\r\n@a.md\r\n")
+            format!("\u{feff}{STARTUP_BEGIN}\r\n{STARTUP_HEADING}\r\nnew\r\n{STARTUP_END}\r\n\r\n# Mine\r\n@a.md\r\n")
         );
         assert_eq!(merge_agents(&source, &after), (0, after.clone()));
     }
@@ -441,7 +409,7 @@ mod tests {
             format!("{0}{0}@a.md\n", agents("twice", "")),
             format!("  {STARTUP_BEGIN}\n  indented\n  {STARTUP_END}\n@a.md\n"),
             format!(
-                "{STARTUP_BEGIN}\none\n  {STARTUP_END}\nMy notes.\n  {STARTUP_BEGIN}\ntwo\n{STARTUP_END}\n@a.md\n"
+                "{STARTUP_BEGIN}\n{STARTUP_HEADING}\none\n  {STARTUP_END}\nMy notes.\n  {STARTUP_BEGIN}\ntwo\n{STARTUP_END}\n@a.md\n"
             ),
         ] {
             assert_eq!(merge_agents(&source, &before), (0, before.clone()));
@@ -456,33 +424,16 @@ mod tests {
     }
 
     #[test]
-    fn agents_fenced_example_is_kept_and_a_live_block_is_added() {
-        let example = agents("example", "");
+    fn agents_markers_around_user_text_are_left_alone() {
+        let example = format!("{STARTUP_BEGIN}\nKeep this example.\n{STARTUP_END}\n");
+        let source = agents("new", "@a.md\n");
         for before in [
-            format!("```md\n{example}```\n@a.md\n"),
-            format!("~~~~\n```\n~~~\n{example}~~~~\n@a.md\n"),
-            format!("~~~\n    ~~~\n{example}~~~\n@a.md\n"),
+            format!("{example}@a.md\n"),
+            format!("```\n{example}```\n@a.md\n"),
             format!("- ```sh\n  x\n  ```\n\n```\n{example}```\n@a.md\n"),
-            format!("- a\n  10. ```sh\n      x\n      ```\n\n```\n{example}```\n@a.md\n"),
-            format!("> ```sh\n> x\n> ```\n\n```\n{example}```\n@a.md\n"),
+            format!("{example}\n{}", agents("old", "@a.md\n")),
         ] {
-            let source = agents("new", "@a.md\n");
-            let (_, after) = merge_agents(&source, &before);
-            assert_eq!(
-                after,
-                format!("{STARTUP_BEGIN}\nnew\n{STARTUP_END}\n\n{before}")
-            );
-            assert_eq!(merge_agents(&source, &after), (0, after.clone()));
-        }
-        // Inline code that looks like a fence does not hide a real block.
-        for text in [
-            "```x```",
-            "- ```sh\n  x\n  ```",
-            "- item\n1. ข้อ\n> quote\n---\n2026",
-        ] {
-            let before = format!("{text}\n{}", agents("old", "@a.md\n"));
-            let (_, after) = merge_agents(&agents("new", "@a.md\n"), &before);
-            assert_eq!(after, before.replace("old", "new"));
+            assert_eq!(merge_agents(&source, &before), (0, before.clone()));
         }
     }
 

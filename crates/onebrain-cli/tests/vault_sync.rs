@@ -371,7 +371,7 @@ fn harness_files_get_new_imports_injected() {
 #[test]
 fn plugin_update_gives_an_old_agents_file_the_startup_block() {
     const BLOCK: &str =
-        "<!-- onebrain:startup:begin -->\nLoad the vault first.\n<!-- onebrain:startup:end -->\n";
+        "<!-- onebrain:startup:begin -->\n## Required startup\nLoad the vault first.\n<!-- onebrain:startup:end -->\n";
     const IMPORT: &str = "@.claude/plugins/onebrain/INSTRUCTIONS.md\n";
     let dir = tempdir().unwrap();
     let vault = make_vault(dir.path());
