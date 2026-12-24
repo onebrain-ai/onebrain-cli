@@ -180,7 +180,11 @@ fn sync_startup_block(repo: &str, vault: &str) -> Result<Option<String>, Damaged
             // A byte-order mark and YAML frontmatter only count at the very top.
             let at = frontmatter_end(vault);
             let (top, body) = vault.split_at(at);
-            let gap = if top.ends_with("---") { eol } else { "" };
+            let gap = if at == vault.len() && top.contains("---") && !top.ends_with('\n') {
+                eol
+            } else {
+                ""
+            };
             format!("{top}{gap}{block}{eol}{eol}{body}")
         }
     };
@@ -457,11 +461,12 @@ mod tests {
 
     #[test]
     fn agents_frontmatter_at_the_end_of_the_file_stays_first() {
-        let (_, after) = merge_agents(&agents("new", ""), "---\ntags: [ops]\n---");
-        assert_eq!(
-            after,
-            format!("---\ntags: [ops]\n---\n{}", agents("new", "\n"))
-        );
+        for top in ["---\ntags: [ops]\n---", "---\ntags: [ops]\n--- "] {
+            let source = agents("new", "");
+            let (_, after) = merge_agents(&source, top);
+            assert_eq!(after, format!("{top}\n{}", agents("new", "\n")));
+            assert_eq!(merge_agents(&source, &after), (0, after.clone()));
+        }
     }
 
     #[test]
