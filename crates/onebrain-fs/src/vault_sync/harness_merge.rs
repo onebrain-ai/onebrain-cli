@@ -13,6 +13,8 @@
 //!      added at the top when the vault has none. Codex does not expand `@`-lines,
 //!      so without this block it never loads the vault's instructions or memory.
 //!      Damaged markers or a symlinked file are left alone, with a warning.
+//!      The release's block must not hold lines that start with `@`: step (e)
+//!      would treat them as the vault's own imports.
 //!   3. Return total imports added across all three files.
 //!
 //! Splits text on `\n` (LF only) — Bun's `.split('\n')` doesn't normalize CRLF;
@@ -48,6 +50,19 @@ pub fn merge_harness_file(
         Err(_) => return Ok(0), // Source not in tarball — nothing to do
     };
 
+    // A linked AGENTS.md may be shared with other folders: never write to it.
+    if filename == "AGENTS.md" && dest_path.is_symlink() {
+        let current = fs::read_to_string(&dest_path).unwrap_or_default();
+        if sync_startup_block(&repo_text, &current) != Ok(None) {
+            eprintln!(
+                "⚠ vault-sync: AGENTS.md is a symlink, so its startup block was not updated; \
+                 Codex may start without this vault's memory\n\
+                 💡 replace the link with a regular file, then run `onebrain plugin update` again"
+            );
+        }
+        return Ok(0);
+    }
+
     let mut vault_text = match fs::read_to_string(&dest_path) {
         Ok(t) => t,
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -63,12 +78,6 @@ pub fn merge_harness_file(
     if filename == "AGENTS.md" {
         match sync_startup_block(&repo_text, &vault_text) {
             Ok(None) => {}
-            // The link may lead to instructions shared with other folders.
-            Ok(Some(_)) if dest_path.is_symlink() => eprintln!(
-                "⚠ vault-sync: AGENTS.md is a symlink, so its startup block was not updated; \
-                 Codex may start without this vault's memory\n\
-                 💡 replace the link with a regular file, then run `onebrain plugin update` again"
-            ),
             Ok(Some(updated)) => {
                 vault_text = updated;
                 block_changed = true;
@@ -185,14 +194,20 @@ fn startup_block_range(text: &str) -> Result<Option<Range<usize>>, DamagedMarker
         offset += raw.len();
         let line = line.trim_end();
         let body = line.trim_start();
+        // Four spaces or a tab make a line plain code: it cannot open or close a fence.
+        let indent = &line[..line.len() - body.len()];
+        let can_fence = indent.len() <= 3 && !indent.contains('\t');
         if let Some(open) = fence {
             // Closed by at least as many of the same character, and nothing else.
-            if body.starts_with(open) && body.trim_start_matches(&open[..1]).is_empty() {
+            if can_fence && body.starts_with(open) && body.trim_start_matches(&open[..1]).is_empty()
+            {
                 fence = None;
             }
             continue;
         }
-        fence = opening_fence(body);
+        if can_fence {
+            fence = opening_fence(body);
+        }
         match body {
             STARTUP_BEGIN | STARTUP_END if body.len() != line.len() => return Err(DamagedMarkers),
             STARTUP_BEGIN => begins.push(start),
@@ -222,6 +237,8 @@ fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
     if path.is_symlink() {
         return fs::write(path, text);
     }
+    // A rename would succeed on a read-only file; keep refusing it.
+    fs::OpenOptions::new().write(true).open(path)?;
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
     tmp.write_all(text.as_bytes())?;
     tmp.as_file().sync_all()?;
@@ -417,6 +434,7 @@ mod tests {
         for before in [
             format!("```md\n{example}```\n@a.md\n"),
             format!("~~~~\n```\n~~~\n{example}~~~~\n@a.md\n"),
+            format!("~~~\n    ~~~\n{example}~~~\n@a.md\n"),
         ] {
             let source = agents("new", "@a.md\n");
             let (_, after) = merge_agents(&source, &before);
@@ -434,17 +452,38 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn agents_symlink_target_is_not_given_a_block() {
+    fn agents_symlink_target_is_never_written() {
         let dir = tempdir().unwrap();
         let (ext, vault) = (dir.path().join("ext"), dir.path().join("vault"));
         let shared = dir.path().join("shared.md");
-        write(&ext.join("AGENTS.md"), &agents("new", "@a.md\n"));
+        write(&ext.join("AGENTS.md"), &agents("new", "@a.md\n@b.md\n"));
         write(&shared, "# Shared\n@a.md\n");
         fs::create_dir_all(&vault).unwrap();
         std::os::unix::fs::symlink(&shared, vault.join("AGENTS.md")).unwrap();
         assert_eq!(merge_harness_file(&ext, &vault, "AGENTS.md").unwrap(), 0);
         assert_eq!(fs::read_to_string(&shared).unwrap(), "# Shared\n@a.md\n");
         assert!(vault.join("AGENTS.md").is_symlink());
+        // A dangling link must not create its target.
+        fs::remove_file(&shared).unwrap();
+        assert_eq!(merge_harness_file(&ext, &vault, "AGENTS.md").unwrap(), 0);
+        assert!(!shared.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_vault_file_is_still_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let (ext, vault) = (dir.path().join("ext"), dir.path().join("vault"));
+        let file = vault.join("AGENTS.md");
+        write(&ext.join("AGENTS.md"), &agents("new", "@a.md\n"));
+        write(&file, "# Mine\n@a.md\n");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        if fs::OpenOptions::new().write(true).open(&file).is_ok() {
+            return; // root ignores the mode
+        }
+        assert!(merge_harness_file(&ext, &vault, "AGENTS.md").is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "# Mine\n@a.md\n");
     }
 
     #[cfg(unix)]

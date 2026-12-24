@@ -413,8 +413,13 @@ fn plugin_update_gives_an_old_agents_file_the_startup_block() {
     // Damaged markers: the file stays, the rest of the update still lands.
     let damaged = after.replace("<!-- onebrain:startup:end -->\n", "");
     fs::write(vault.join("AGENTS.md"), &damaged).unwrap();
+    // The config step runs after the harness step and puts the channel back.
+    let config = vault.join("onebrain.yml");
+    fs::write(&config, "folders: {}\n").unwrap();
     let (stderr, after) = update("1.12.0");
     assert_eq!(after, damaged);
+    let config = fs::read_to_string(config).unwrap();
+    assert!(config.contains("update_channel"), "{config}");
     assert!(stderr.contains("startup block not updated"), "{stderr}");
 }
 
