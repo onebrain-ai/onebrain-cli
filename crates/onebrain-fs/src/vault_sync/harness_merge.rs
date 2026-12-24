@@ -55,11 +55,11 @@ pub fn merge_harness_file(
 
     let vault_text = match fs::read_to_string(&dest_path) {
         Ok(t) => t,
-        // Not UTF-8 text: skip it, so the user's file is not overwritten.
-        Err(e) if e.kind() == ErrorKind::InvalidData => {
+        // There, but not readable as UTF-8 text: never overwrite the user's file.
+        Err(e) if e.kind() != ErrorKind::NotFound => {
             eprintln!(
-                "⚠ vault-sync: {filename} was not updated: it is not UTF-8 text\n\
-                 💡 save it as UTF-8, then run `onebrain plugin update` again"
+                "⚠ vault-sync: {filename} was not updated: {e}\n\
+                 💡 make it readable and save it as UTF-8 text, then run `onebrain plugin update` again"
             );
             return Ok(0);
         }
@@ -140,7 +140,11 @@ fn refresh_startup_block(extracted_dir: &Path, vault_root: &Path) {
                 eprintln!("{BLOCK_UPDATED}");
                 return;
             }
-            Err(e) => format!("{e}\n💡 make the file writable"),
+            Err(e) => {
+                // A full disk can cut the file short; the old text still fits.
+                let _ = fs::write(&path, &vault);
+                format!("{e}\n💡 check that the file is writable and the disk is not full")
+            }
         },
         Err(DamagedMarkers) => format!(
             "its markers are damaged, repeated or around other text\n\
@@ -214,8 +218,8 @@ fn frontmatter_end(text: &str) -> usize {
 ///
 /// The range is replaced, so it must be ours beyond doubt: one marker of each
 /// kind, alone on its line without indentation, with OneBrain's own heading as
-/// the first line inside, no other marker or code fence inside, and not wrapped in
-/// a code fence. Anything else is `DamagedMarkers`.
+/// the first line inside, no other marker, code fence or import inside, and no code
+/// fence anywhere above it. Anything else is `DamagedMarkers`.
 fn startup_block_range(text: &str) -> Result<Option<Range<usize>>, DamagedMarkers> {
     let (mut begins, mut ends) = (Vec::new(), Vec::new());
     let mut offset = 0;
@@ -242,14 +246,11 @@ fn startup_block_range(text: &str) -> Result<Option<Range<usize>>, DamagedMarker
     let ours = inside.lines().next().map(str::trim_end) == Some(STARTUP_HEADING)
         // Signs that the two markers do not belong together.
         && !["onebrain:startup:", "```", "~~~"].iter().any(|s| inside.contains(s))
-        // An example in someone's own notes.
-        && !(is_fence(text[..begin].trim_end().lines().next_back())
-            && is_fence(text[end..].trim_start().lines().next()));
+        // Step (e) may have put one of the vault's imports in there.
+        && !inside.lines().any(|l| l.starts_with('@'))
+        // Below a code fence it may be an example in someone's own notes.
+        && !["```", "~~~"].iter().any(|s| text[..begin].contains(s));
     ours.then_some(Some(begin..end)).ok_or(DamagedMarkers)
-}
-
-fn is_fence(line: Option<&str>) -> bool {
-    line.is_some_and(|l| l.trim_start().starts_with("```") || l.trim_start().starts_with("~~~"))
 }
 
 fn count_at_lines(text: &str) -> u64 {
@@ -480,6 +481,9 @@ mod tests {
             format!("{STARTUP_BEGIN}\n{STARTUP_HEADING}.sh\nmine\n{STARTUP_END}\n@a.md\n"),
             // OneBrain's heading with the user's own text, as an example.
             format!("```md\n\n{}\n```\n@a.md\n", agents("Read our checklist first.", "")),
+            format!("> ```md\n# Example\n{}```\n@a.md\n", agents("Read our checklist first.", "")),
+            // An import between the markers.
+            agents("old\n@a.md", ""),
             // Each marker in its own code fence.
             format!("```\n{STARTUP_BEGIN}\n{STARTUP_HEADING}\n```\nnotes\n```\n{STARTUP_END}\n```\n@a.md\n"),
             // A first end marker with text after it.
@@ -568,6 +572,13 @@ mod tests {
         drop(handle);
         assert_eq!(merge_harness_files(&ext, &vault).unwrap(), 0);
         assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), old);
+    }
+
+    #[test]
+    fn agents_new_import_is_not_lost_in_an_old_block() {
+        let before = agents("old\n@a.md", "");
+        let (added, after) = merge_agents(&agents("new", "@a.md\n@b.md\n"), &before);
+        assert_eq!((added, after), (1, agents("old\n@b.md\n@a.md", "")));
     }
 
     #[test]
