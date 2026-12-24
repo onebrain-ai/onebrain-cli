@@ -499,7 +499,7 @@ mod tests {
             format!("> ```md\n# Example\n{}```\n@a.md\n", agents("Read our checklist first.", "")),
             // An import between the markers.
             agents("old\n@a.md", ""),
-            agents("old\r@a.md", ""),
+            agents("old\r@mine.md", "@a.md\n"),
             // Each marker in its own code fence.
             format!("```\n{STARTUP_BEGIN}\n{STARTUP_HEADING}\n```\nnotes\n```\n{STARTUP_END}\n```\n@a.md\n"),
             // A first end marker with text after it.
