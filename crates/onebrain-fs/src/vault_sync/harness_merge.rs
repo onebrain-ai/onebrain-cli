@@ -23,7 +23,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::ops::Range;
 use std::path::Path;
 
@@ -135,15 +135,19 @@ fn refresh_startup_block(extracted_dir: &Path, vault_root: &Path) {
         Ok(Some(_)) if path.is_symlink() => {
             "the file is a symlink\n💡 replace the link with a regular file".to_string()
         }
-        Ok(Some(updated)) => match fs::write(&path, updated) {
+        Ok(Some(updated)) => match overwrite(&path, &updated) {
             Ok(()) => {
                 eprintln!("{BLOCK_UPDATED}");
                 return;
             }
             Err(e) => {
-                // A full disk can cut the file short; the old text still fits.
-                let _ = fs::write(&path, &vault);
-                format!("{e}\n💡 check that the file is writable and the disk is not full")
+                let kept = match overwrite(&path, &vault) {
+                    Err(_) if fs::read_to_string(&path).ok().as_ref() != Some(&vault) => {
+                        " (the file may be damaged)"
+                    }
+                    _ => "",
+                };
+                format!("{e}{kept}\n💡 check that the file is writable and the disk is not full")
             }
         },
         Err(DamagedMarkers) => format!(
@@ -156,6 +160,14 @@ fn refresh_startup_block(extracted_dir: &Path, vault_root: &Path) {
         "⚠ vault-sync: AGENTS.md startup block not updated, so Codex may start without this \
          vault's memory: {problem}, then run `onebrain plugin update` again"
     );
+}
+
+/// Overwrite a file without emptying it first: the space it has stays its own, so
+/// the old text can go back even when a full disk or a quota stops the new one.
+fn overwrite(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new().write(true).open(path)?;
+    file.write_all(text.as_bytes())?;
+    file.set_len(text.len() as u64)
 }
 
 /// Merge all three harness files. Returns total imports added.
@@ -247,7 +259,7 @@ fn startup_block_range(text: &str) -> Result<Option<Range<usize>>, DamagedMarker
         // Signs that the two markers do not belong together.
         && !["onebrain:startup:", "```", "~~~"].iter().any(|s| inside.contains(s))
         // Step (e) may have put one of the vault's imports in there.
-        && !inside.lines().any(|l| l.starts_with('@'))
+        && !inside.split(['\n', '\r']).any(|l| l.starts_with('@'))
         // Below a code fence it may be an example in someone's own notes.
         && !["```", "~~~"].iter().any(|s| text[..begin].contains(s));
     ours.then_some(Some(begin..end)).ok_or(DamagedMarkers)
@@ -389,6 +401,9 @@ mod tests {
         let (added, after) = merge_agents(&source, &before);
         assert_eq!(added, 0);
         assert_eq!(after, before.replace("old", "new"));
+        // A shorter block leaves nothing of the longer one behind.
+        let longer = before.replace("old", "a much longer old block");
+        assert_eq!(merge_agents(&source, &longer), (0, after));
     }
 
     #[test]
@@ -484,6 +499,7 @@ mod tests {
             format!("> ```md\n# Example\n{}```\n@a.md\n", agents("Read our checklist first.", "")),
             // An import between the markers.
             agents("old\n@a.md", ""),
+            agents("old\r@a.md", ""),
             // Each marker in its own code fence.
             format!("```\n{STARTUP_BEGIN}\n{STARTUP_HEADING}\n```\nnotes\n```\n{STARTUP_END}\n```\n@a.md\n"),
             // A first end marker with text after it.
