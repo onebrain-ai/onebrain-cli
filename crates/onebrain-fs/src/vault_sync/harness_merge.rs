@@ -12,7 +12,7 @@
 //!      The text between the two markers belongs to OneBrain; it is replaced, or
 //!      added at the top when the vault has none. Codex does not expand `@`-lines,
 //!      so without this block it never loads the vault's instructions or memory.
-//!      Damaged markers leave the file's block alone and print a warning.
+//!      Damaged markers or a symlinked file are left alone, with a warning.
 //!   3. Return total imports added across all three files.
 //!
 //! Splits text on `\n` (LF only) — Bun's `.split('\n')` doesn't normalize CRLF;
@@ -20,12 +20,15 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::ops::Range;
 use std::path::Path;
 
 const STARTUP_BEGIN: &str = "<!-- onebrain:startup:begin -->";
 const STARTUP_END: &str = "<!-- onebrain:startup:end -->";
+
+const BLOCK_UPDATED: &str =
+    "✓ vault-sync: updated the OneBrain startup block in AGENTS.md (your own text is unchanged)";
 
 /// The three harness files vault-sync merges.
 pub const HARNESS_FILES: [&str; 3] = ["CLAUDE.md", "GEMINI.md", "AGENTS.md"];
@@ -59,15 +62,21 @@ pub fn merge_harness_file(
     let mut block_changed = false;
     if filename == "AGENTS.md" {
         match sync_startup_block(&repo_text, &vault_text) {
+            Ok(None) => {}
+            // The link may lead to instructions shared with other folders.
+            Ok(Some(_)) if dest_path.is_symlink() => eprintln!(
+                "⚠ vault-sync: AGENTS.md is a symlink, so its startup block was not updated; \
+                 Codex may start without this vault's memory\n\
+                 💡 replace the link with a regular file, then run `onebrain plugin update` again"
+            ),
             Ok(Some(updated)) => {
                 vault_text = updated;
                 block_changed = true;
             }
-            Ok(None) => {}
             Err(DamagedMarkers) => eprintln!(
                 "⚠ vault-sync: AGENTS.md startup block not updated: its markers are damaged\n\
-                 💡 keep one `{STARTUP_BEGIN}` line and one `{STARTUP_END}` line after it, or \
-                 delete both, then run `onebrain plugin update` again"
+                 💡 keep one `{STARTUP_BEGIN}` line and one `{STARTUP_END}` line after it, both \
+                 without indentation, or delete them all, then run `onebrain plugin update` again"
             ),
         }
     }
@@ -88,7 +97,8 @@ pub fn merge_harness_file(
 
     if new_imports.is_empty() {
         if block_changed {
-            fs::write(&dest_path, vault_text)?;
+            replace_file(&dest_path, &vault_text)?;
+            eprintln!("{BLOCK_UPDATED}");
         }
         return Ok(0);
     }
@@ -119,7 +129,10 @@ pub fn merge_harness_file(
     }
 
     let merged = vault_lines.join("\n");
-    fs::write(&dest_path, merged)?;
+    replace_file(&dest_path, &merged)?;
+    if block_changed {
+        eprintln!("{BLOCK_UPDATED}");
+    }
     Ok(new_imports.len() as u64)
 }
 
@@ -160,25 +173,61 @@ fn sync_startup_block(repo: &str, vault: &str) -> Result<Option<String>, Damaged
 }
 
 /// Byte range from the begin marker through the end marker. A marker counts only
-/// when it is alone on its line, so prose that quotes one is ignored.
+/// when it is alone on its line and outside a fenced code block, so prose and
+/// examples are ignored. An indented marker is ambiguous, so it counts as damage.
 fn startup_block_range(text: &str) -> Result<Option<Range<usize>>, DamagedMarkers> {
     let (mut begins, mut ends) = (Vec::new(), Vec::new());
+    let mut fence: Option<&str> = None;
     let mut offset = 0;
     for raw in text.split_inclusive('\n') {
         let line = raw.trim_start_matches('\u{feff}');
         let start = offset + (raw.len() - line.len());
-        match line.trim_end() {
+        offset += raw.len();
+        let line = line.trim_end();
+        let body = line.trim_start();
+        if let Some(open) = fence {
+            // Closed by at least as many of the same character, and nothing else.
+            if body.starts_with(open) && body.trim_start_matches(&open[..1]).is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        fence = opening_fence(body);
+        match body {
+            STARTUP_BEGIN | STARTUP_END if body.len() != line.len() => return Err(DamagedMarkers),
             STARTUP_BEGIN => begins.push(start),
             STARTUP_END => ends.push(start + STARTUP_END.len()),
             _ => {}
         }
-        offset += raw.len();
     }
     match (begins.as_slice(), ends.as_slice()) {
         ([], []) => Ok(None),
         ([begin], [end]) if begin < end => Ok(Some(*begin..*end)),
         _ => Err(DamagedMarkers),
     }
+}
+
+/// The run of backticks or tildes that opens a fenced code block, if any.
+fn opening_fence(line: &str) -> Option<&str> {
+    let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let info = line.trim_start_matches(mark);
+    let run = &line[..line.len() - info.len()];
+    // "```x```" on one line is inline code, not a fence.
+    (run.len() >= 3 && !(mark == '`' && info.contains('`'))).then_some(run)
+}
+
+/// Replace a user's file so that a failed write cannot truncate it. A symlink is
+/// written through, as before.
+fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
+    if path.is_symlink() {
+        return fs::write(path, text);
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    tmp.write_all(text.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    fs::set_permissions(tmp.path(), fs::metadata(path)?.permissions())?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 fn count_at_lines(text: &str) -> u64 {
@@ -346,6 +395,10 @@ mod tests {
             format!("{STARTUP_END}\nno begin\n@a.md\n"),
             format!("{STARTUP_END}\nswapped\n{STARTUP_BEGIN}\n@a.md\n"),
             format!("{0}{0}@a.md\n", agents("twice", "")),
+            format!("  {STARTUP_BEGIN}\n  indented\n  {STARTUP_END}\n@a.md\n"),
+            format!(
+                "{STARTUP_BEGIN}\none\n  {STARTUP_END}\nMy notes.\n  {STARTUP_BEGIN}\ntwo\n{STARTUP_END}\n@a.md\n"
+            ),
         ] {
             assert_eq!(merge_agents(&source, &before), (0, before.clone()));
         }
@@ -356,6 +409,65 @@ mod tests {
         let before = format!("Do not edit `{STARTUP_BEGIN}`.\n@a.md\n");
         let (_, after) = merge_agents(&agents("new", "@a.md\n"), &before);
         assert!(after.starts_with(STARTUP_BEGIN) && after.ends_with(&before));
+    }
+
+    #[test]
+    fn agents_fenced_example_is_kept_and_a_live_block_is_added() {
+        let example = agents("example", "");
+        for before in [
+            format!("```md\n{example}```\n@a.md\n"),
+            format!("~~~~\n```\n~~~\n{example}~~~~\n@a.md\n"),
+        ] {
+            let source = agents("new", "@a.md\n");
+            let (_, after) = merge_agents(&source, &before);
+            assert_eq!(
+                after,
+                format!("{STARTUP_BEGIN}\nnew\n{STARTUP_END}\n\n{before}")
+            );
+            assert_eq!(merge_agents(&source, &after), (0, after.clone()));
+        }
+        // Inline code that looks like a fence does not hide a real block.
+        let before = format!("```x```\n{}", agents("old", "@a.md\n"));
+        let (_, after) = merge_agents(&agents("new", "@a.md\n"), &before);
+        assert_eq!(after, before.replace("old", "new"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agents_symlink_target_is_not_given_a_block() {
+        let dir = tempdir().unwrap();
+        let (ext, vault) = (dir.path().join("ext"), dir.path().join("vault"));
+        let shared = dir.path().join("shared.md");
+        write(&ext.join("AGENTS.md"), &agents("new", "@a.md\n"));
+        write(&shared, "# Shared\n@a.md\n");
+        fs::create_dir_all(&vault).unwrap();
+        std::os::unix::fs::symlink(&shared, vault.join("AGENTS.md")).unwrap();
+        assert_eq!(merge_harness_file(&ext, &vault, "AGENTS.md").unwrap(), 0);
+        assert_eq!(fs::read_to_string(&shared).unwrap(), "# Shared\n@a.md\n");
+        assert!(vault.join("AGENTS.md").is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agents_write_replaces_the_file_whole_and_keeps_its_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempdir().unwrap();
+        let (ext, vault) = (dir.path().join("ext"), dir.path().join("vault"));
+        let file = vault.join("AGENTS.md");
+        write(&ext.join("AGENTS.md"), &agents("new", "@a.md\n"));
+        write(&file, "# Mine\n@a.md\n");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        let inode = fs::metadata(&file).unwrap().ino();
+        merge_harness_file(&ext, &vault, "AGENTS.md").unwrap();
+        let after = fs::metadata(&file).unwrap();
+        // A new inode: the old file was never truncated in place.
+        assert_ne!(after.ino(), inode);
+        assert_eq!(after.mode() & 0o777, 0o640);
+        assert_eq!(
+            fs::read_dir(&vault).unwrap().count(),
+            1,
+            "no temp file left"
+        );
     }
 
     #[test]
