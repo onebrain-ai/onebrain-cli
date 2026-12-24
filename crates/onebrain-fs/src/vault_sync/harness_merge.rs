@@ -30,7 +30,7 @@ const STARTUP_BEGIN: &str = "<!-- onebrain:startup:begin -->";
 const STARTUP_END: &str = "<!-- onebrain:startup:end -->";
 /// First line of every block OneBrain ships. A release that changes it needs a
 /// CLI that knows both, or existing vaults keep their old block with a warning.
-const STARTUP_HEADING: &str = "## Required startup";
+const STARTUP_HEADING: &str = "## Required startup — before the first response";
 
 const BLOCK_UPDATED: &str =
     "✓ vault-sync: updated the OneBrain startup block in AGENTS.md (your own text is unchanged)";
@@ -85,12 +85,15 @@ pub fn merge_harness_file(
                 vault_text = updated;
                 block_changed = true;
             }
-            Err(DamagedMarkers) => eprintln!(
-                "⚠ vault-sync: AGENTS.md startup block not updated: its markers are \
+            Err(DamagedMarkers) => {
+                eprintln!(
+                    "⚠ vault-sync: AGENTS.md startup block not updated: its markers are \
                  damaged, repeated or around other text\n\
                  💡 remove every `{STARTUP_BEGIN}` and `{STARTUP_END}` line and the OneBrain text \
                  between them, then run `onebrain plugin update` again"
-            ),
+                );
+                return Ok(0);
+            }
         }
     }
 
@@ -174,15 +177,30 @@ fn sync_startup_block(repo: &str, vault: &str) -> Result<Option<String>, Damaged
     let updated = match startup_block_range(vault)? {
         Some(old) => format!("{}{block}{}", &vault[..old.start], &vault[old.end..]),
         None => {
-            // A byte-order mark is only valid as the first character.
-            let (bom, body) = match vault.strip_prefix('\u{feff}') {
-                Some(body) => ("\u{feff}", body),
-                None => ("", vault),
-            };
-            format!("{bom}{block}{eol}{eol}{body}")
+            // A byte-order mark and YAML frontmatter only count at the very top.
+            let at = frontmatter_end(vault);
+            let (top, body) = vault.split_at(at);
+            format!("{top}{block}{eol}{eol}{body}")
         }
     };
     Ok((updated != vault).then_some(updated))
+}
+
+/// Where the text starts after a byte-order mark and closed YAML frontmatter.
+fn frontmatter_end(text: &str) -> usize {
+    let bom = text.len() - text.trim_start_matches('\u{feff}').len();
+    let mut offset = bom;
+    for (i, line) in text[bom..].split_inclusive('\n').enumerate() {
+        offset += line.len();
+        match (i, line.trim_end()) {
+            (0, "---") => {}
+            (0, _) => return bom,
+            // A last line without a newline leaves no room for the block below it.
+            (_, "---") if line.ends_with('\n') => return offset,
+            _ => {}
+        }
+    }
+    bom
 }
 
 /// Byte range of the startup block, from the begin marker through the end marker.
@@ -194,7 +212,7 @@ fn sync_startup_block(repo: &str, vault: &str) -> Result<Option<String>, Damaged
 fn startup_block_range(text: &str) -> Result<Option<Range<usize>>, DamagedMarkers> {
     let (mut begins, mut ends) = (Vec::new(), Vec::new());
     let mut offset = 0;
-    for raw in text.split_inclusive('\n') {
+    for raw in text.split_inclusive(['\n', '\r']) {
         let line = raw.trim_start_matches('\u{feff}');
         let start = offset + (raw.len() - line.len());
         offset += raw.len();
@@ -214,7 +232,9 @@ fn startup_block_range(text: &str) -> Result<Option<Range<usize>>, DamagedMarker
             if begin < end
                 && text[begin + STARTUP_BEGIN.len()..*end]
                     .trim_start()
-                    .starts_with(STARTUP_HEADING) =>
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.trim_end() == STARTUP_HEADING) =>
         {
             Ok(Some(*begin..*end))
         }
@@ -401,7 +421,7 @@ mod tests {
 
     #[test]
     fn agents_with_damaged_markers_is_left_alone() {
-        let source = agents("new", "@a.md\n");
+        let source = agents("new", "@a.md\n@b.md\n");
         for before in [
             format!("{STARTUP_BEGIN}\nno end\n@a.md\n"),
             format!("{STARTUP_END}\nno begin\n@a.md\n"),
@@ -424,6 +444,22 @@ mod tests {
     }
 
     #[test]
+    fn agents_block_goes_below_frontmatter() {
+        let source = agents("new", "@a.md\n");
+        let block = agents("new", "\n");
+        for (top, body) in [
+            ("---\ntags: [ops]\n---\n", "# Mine\n@a.md\n"),
+            ("\u{feff}---\ntags: [ops]\n---\n", "# Mine\n@a.md\n"),
+            ("", "---\nnever closed\n@a.md\n"),
+            ("", "# Mine\n---\n@a.md\n"),
+        ] {
+            let (_, after) = merge_agents(&source, &format!("{top}{body}"));
+            assert_eq!(after, format!("{top}{block}{body}"));
+            assert_eq!(merge_agents(&source, &after), (0, after.clone()));
+        }
+    }
+
+    #[test]
     fn agents_markers_around_user_text_are_left_alone() {
         let example = format!("{STARTUP_BEGIN}\nKeep this example.\n{STARTUP_END}\n");
         let source = agents("new", "@a.md\n");
@@ -432,6 +468,9 @@ mod tests {
             format!("```\n{example}```\n@a.md\n"),
             format!("- ```sh\n  x\n  ```\n\n```\n{example}```\n@a.md\n"),
             format!("{example}\n{}", agents("old", "@a.md\n")),
+            format!("{STARTUP_BEGIN}\n{STARTUP_HEADING}.sh\nmine\n{STARTUP_END}\n@a.md\n"),
+            // Lone carriage returns end a line too.
+            format!("{STARTUP_BEGIN}\n{STARTUP_HEADING}\n{STARTUP_END}\rnotes\r{STARTUP_BEGIN}\n{STARTUP_HEADING}\n{STARTUP_END}\n@a.md\n"),
         ] {
             assert_eq!(merge_agents(&source, &before), (0, before.clone()));
         }
