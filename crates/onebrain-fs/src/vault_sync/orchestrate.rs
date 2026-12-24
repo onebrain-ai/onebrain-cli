@@ -138,7 +138,7 @@ pub fn run_vault_sync(vault_root: &Path, opts: VaultSyncOptions) -> VaultSyncRes
             progress.stop("harness merge failed");
             eprintln!(
                 "✗ vault-sync: harness merge failed: {e}\n\
-                 💡 check that CLAUDE.md / GEMINI.md at the vault root are writable, then \
+                 💡 check that CLAUDE.md / GEMINI.md / AGENTS.md at the vault root are writable, then \
                  retry `onebrain vault sync`"
             );
             result.error = Some(e.to_string());
@@ -152,7 +152,7 @@ pub fn run_vault_sync(vault_root: &Path, opts: VaultSyncOptions) -> VaultSyncRes
             if imports_added == 1 { "" } else { "s" }
         ));
     } else {
-        progress.stop("harness files up-to-date");
+        progress.stop("harness files checked");
     }
 
     // ── Step 6 · onebrain.yml update ─────────────────────────────────────────

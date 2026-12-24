@@ -49,7 +49,9 @@ fn build_tarball(prefix: &str, version: &str, files: &[(&str, &str)]) -> Vec<u8>
             ),
         ];
         for (k, v) in files {
-            all.push((format!("{prefix}/{k}"), v.to_string()));
+            let path = format!("{prefix}/{k}");
+            all.retain(|(p, _)| *p != path);
+            all.push((path, v.to_string()));
         }
         for (path, content) in &all {
             let mut h = tar::Header::new_gnu();
@@ -364,6 +366,61 @@ fn harness_files_get_new_imports_injected() {
         .matches("@.claude/plugins/onebrain/INSTRUCTIONS.md")
         .count();
     assert_eq!(dup, 1);
+}
+
+#[test]
+fn plugin_update_gives_an_old_agents_file_the_startup_block() {
+    const BLOCK: &str =
+        "<!-- onebrain:startup:begin -->\n## Required startup — before the first response\nLoad the vault first.\n<!-- onebrain:startup:end -->\n";
+    const IMPORT: &str = "@.claude/plugins/onebrain/INSTRUCTIONS.md\n";
+    let dir = tempdir().unwrap();
+    let vault = make_vault(dir.path());
+    let before = format!("# My rules\n\nKeep this.  \n{IMPORT}");
+    fs::write(vault.join("AGENTS.md"), &before).unwrap();
+    let source = format!("{BLOCK}{IMPORT}");
+    let update = |version: &str| {
+        let prefix = "onebrain-ai-onebrain-abc1234";
+        let tarball = build_tarball(prefix, version, &[("AGENTS.md", &source)]);
+        let fixture = dir.path().join("fixture.tar.gz");
+        fs::write(&fixture, tarball).unwrap();
+        let out = Command::cargo_bin("onebrain")
+            .unwrap()
+            .args(["plugin", "update", "--json"])
+            .current_dir(&vault)
+            .env("HOME", dir.path())
+            .env("ONEBRAIN_CACHE_DIR", support::scratch_cache_root())
+            .env("ONEBRAIN_VAULT_SYNC_FIXTURE", &fixture)
+            .env(
+                "ONEBRAIN_INSTALLED_PLUGINS_PATH",
+                vault.join(".isolated-installed_plugins.json"),
+            )
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "stderr: {stderr}");
+        let manifest = vault.join(".claude/plugins/onebrain/.claude-plugin/plugin.json");
+        assert!(fs::read_to_string(manifest).unwrap().contains(version));
+        (stderr, fs::read_to_string(vault.join("AGENTS.md")).unwrap())
+    };
+
+    let (stderr, after) = update("1.11.0");
+    assert_eq!(after, format!("{BLOCK}\n{before}"));
+    assert!(
+        stderr.contains("updated the OneBrain startup block"),
+        "{stderr}"
+    );
+
+    // Damaged markers: the file stays, the rest of the update still lands.
+    let damaged = after.replace("<!-- onebrain:startup:end -->\n", "");
+    fs::write(vault.join("AGENTS.md"), &damaged).unwrap();
+    // The config step runs after the harness step and puts the channel back.
+    let config = vault.join("onebrain.yml");
+    fs::write(&config, "folders: {}\n").unwrap();
+    let (stderr, after) = update("1.12.0");
+    assert_eq!(after, damaged);
+    let config = fs::read_to_string(config).unwrap();
+    assert!(config.contains("update_channel"), "{config}");
+    assert!(stderr.contains("startup block not updated"), "{stderr}");
 }
 
 // ─────────────────────────────────────────────────────────────────────────
